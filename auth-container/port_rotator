@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+
+################################################################################
+# Port Rotator - Docker Service Port Obfuscation Script
+# 
+# Transparently rotates the exposed port of a service using iptables.
+# - Service port remains unchanged (Docker unaware)
+# - Traffic redirected via iptables PREROUTING
+# - Old connections allowed to finish
+# - No root restart needed for Docker
+#
+# Usage: sudo ./port_rotator.sh <service_name> <actual_port> [--remove]
+# Example: sudo ./port_rotator.sh my_app 80
+#          sudo ./port_rotator.sh my_app 80 --remove
+################################################################################
+
+set -euo pipefail
+
+# Configuration
+STATE_DIR="/var/lib/port_rotator"
+LOG_FILE="/var/log/port_rotator.log"
+MIN_PORT=8000
+MAX_PORT=65535
+RESERVED_PORTS=(22 53 67 68 123 161 162 389 443 465 587 636 993 995 1433 1521 3306 3389 5432 5900 6379 8000 8080 8443 9200 9300 27017 27018 50070)
+
+################################################################################
+# Utility Functions
+################################################################################
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE" >&2
+}
+
+error() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: $*" | tee -a "$LOG_FILE" >&2
+    exit 1
+}
+
+warn() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARN: $*" | tee -a "$LOG_FILE" >&2
+}
+
+require_root() {
+    if [[ $EUID -ne 0 ]]; then
+        error "This script must be run as root"
+    fi
+}
+
+validate_port() {
+    local port=$1
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        return 1
+    fi
+    return 0
+}
+
+is_reserved_port() {
+    local port=$1
+    for reserved in "${RESERVED_PORTS[@]}"; do
+        if [[ $port -eq $reserved ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+port_in_use() {
+    local port=$1
+    netstat -tuln 2>/dev/null | grep -q ":$port " && return 0
+    return 1
+}
+
+################################################################################
+# State Management
+################################################################################
+
+init_state_dir() {
+    if [[ ! -d "$STATE_DIR" ]]; then
+        mkdir -p "$STATE_DIR"
+        chmod 700 "$STATE_DIR"
+        log "Created state directory: $STATE_DIR"
+    fi
+}
+
+get_state_file() {
+    local service_name=$1
+    echo "$STATE_DIR/${service_name}.state"
+}
+
+read_state() {
+    local service_name=$1
+    local state_file
+    state_file=$(get_state_file "$service_name")
+    
+    if [[ -f "$state_file" ]]; then
+        cat "$state_file"
+    else
+        echo ""
+    fi
+}
+
+write_state() {
+    local service_name=$1
+    local actual_port=$2
+    local public_port=$3
+    local state_file
+    state_file=$(get_state_file "$service_name")
+    
+    cat > "$state_file" <<EOF
+SERVICE_NAME=$service_name
+ACTUAL_PORT=$actual_port
+PUBLIC_PORT=$public_port
+CREATED=$(date '+%s')
+LAST_ROTATED=$(date '+%Y-%m-%d %H:%M:%S')
+EOF
+    chmod 600 "$state_file"
+}
+
+delete_state() {
+    local service_name=$1
+    local state_file
+    state_file=$(get_state_file "$service_name")
+    
+    if [[ -f "$state_file" ]]; then
+        rm "$state_file"
+        log "Removed state file for: $service_name"
+    fi
+}
+
+################################################################################
+# Port Generation
+################################################################################
+
+generate_random_port() {
+    local service_name=$1
+    local actual_port=$2
+    local attempts=0
+    local max_attempts=100
+    
+    while [[ $attempts -lt $max_attempts ]]; do
+        local candidate=$((RANDOM % (MAX_PORT - MIN_PORT + 1) + MIN_PORT))
+        
+        # Skip if reserved
+        if is_reserved_port "$candidate"; then
+            ((attempts++))
+            continue
+        fi
+        
+        # Skip if same as actual port
+        if [[ $candidate -eq $actual_port ]]; then
+            ((attempts++))
+            continue
+        fi
+        
+        # Skip if in use by another service
+        if port_in_use "$candidate"; then
+            ((attempts++))
+            continue
+        fi
+        
+        # Skip if already assigned to a different service
+        local in_use_by_other=0
+        for state_file in "$STATE_DIR"/*.state; do
+            if [[ -f "$state_file" ]]; then
+                # Extract service name and check if it's ours
+                local file_service=$(basename "$state_file" .state)
+                if [[ "$file_service" != "$service_name" ]]; then
+                    # Check if this port is used by another service
+                    if grep -q "^PUBLIC_PORT=$candidate$" "$state_file" 2>/dev/null; then
+                        in_use_by_other=1
+                        break
+                    fi
+                fi
+            fi
+        done
+        
+        if [[ $in_use_by_other -ne 0 ]]; then
+            ((attempts++))
+	    continue
+        fi
+        
+
+        echo "$candidate"
+        return 0
+    done
+    
+    error "Failed to generate available port after $max_attempts attempts"
+}
+
+################################################################################
+# iptables Management
+################################################################################
+
+add_redirect() {
+    local service_name=$1
+    local actual_port=$2
+    local public_port=$3
+    
+    log "Adding iptables redirect: $public_port -> $actual_port (service: $service_name)"
+    
+    # Step 1: MARK packets coming to public_port (before redirect)
+    iptables -t mangle -A PREROUTING \
+        -p tcp --dport "$public_port" \
+        -m comment --comment "port_rotator:mark:$service_name" \
+        -j MARK --set-mark 1337
+    
+    # Step 2: ALLOW marked packets in INPUT (these came from public port)
+    iptables -I INPUT 1 \
+        -p tcp --dport "$actual_port" \
+        -m mark --mark 1337 \
+        -m comment --comment "port_rotator:allow:$service_name" \
+        -j ACCEPT
+    
+    # Step 3: BLOCK direct access to actual port (unmarked traffic)
+    iptables -A INPUT \
+        -p tcp --dport "$actual_port" \
+        ! -i lo \
+        -m comment --comment "port_rotator:block:$service_name" \
+        -j DROP
+    
+    log "Blocked external access to port $actual_port (localhost allowed)"
+    
+    # Step 4: REDIRECT public port to actual port
+    iptables -t nat -A PREROUTING \
+        -p tcp --dport "$public_port" \
+        -m comment --comment "port_rotator:$service_name" \
+        -j REDIRECT --to-port "$actual_port"
+    
+    iptables -t nat -A OUTPUT \
+        -p tcp --dport "$public_port" \
+        -m comment --comment "port_rotator:$service_name" \
+        -j REDIRECT --to-port "$actual_port"
+    
+    log "iptables rules added successfully"
+}
+
+cleanup_old_rules() {
+    local service_name=$1
+    local actual_port=$2
+    local public_port=$3
+    
+    log "Cleaning up old iptables rules for service: $service_name"
+    
+    # Remove mangle marks
+    while iptables -t mangle -D PREROUTING \
+        -p tcp --dport "$public_port" \
+        -m comment --comment "port_rotator:mark:$service_name" \
+        -j MARK --set-mark 1337 2>/dev/null; do
+        :
+    done
+    
+    # Remove INPUT allow rules
+    while iptables -D INPUT \
+        -p tcp --dport "$actual_port" \
+        -m mark --mark 1337 \
+        -m comment --comment "port_rotator:allow:$service_name" \
+        -j ACCEPT 2>/dev/null; do
+        :
+    done
+    
+    # Remove INPUT block rules
+    while iptables -D INPUT \
+        -p tcp --dport "$actual_port" \
+        ! -i lo \
+        -m comment --comment "port_rotator:block:$service_name" \
+        -j DROP 2>/dev/null; do
+        :
+    done
+    
+    # Remove NAT redirects
+    while iptables -t nat -D PREROUTING \
+        -p tcp --dport "$public_port" \
+        -m comment --comment "port_rotator:$service_name" \
+        -j REDIRECT --to-port "$actual_port" 2>/dev/null; do
+        :
+    done
+    
+    while iptables -t nat -D OUTPUT \
+        -p tcp --dport "$public_port" \
+        -m comment --comment "port_rotator:$service_name" \
+        -j REDIRECT --to-port "$actual_port" 2>/dev/null; do
+        :
+    done
+    
+    log "Old rules cleanup complete"
+}
+
+################################################################################
+# Main Operations
+################################################################################
+
+rotate_port() {
+    local service_name=$1
+    local actual_port=$2
+    
+    log "Rotating port for service: $service_name (actual port: $actual_port)"
+    
+    # Validate actual port
+    if ! validate_port "$actual_port"; then
+        error "Invalid actual port: $actual_port"
+    fi
+    
+    # Check if service port is accessible
+    if ! port_in_use "$actual_port"; then
+        warn "Actual port $actual_port doesn't appear to be in use. Proceeding anyway..."
+    fi
+    
+    # Read previous state
+    local old_state
+    old_state=$(read_state "$service_name")
+    
+    # Clean up old iptables rules
+    if [[ -n "$old_state" ]]; then
+	local public_port
+        public_port=$(echo "$old_state" | grep "^PUBLIC_PORT=" | cut -d= -f2)
+        cleanup_old_rules "$service_name" "$actual_port" "$public_port"
+    fi
+    
+    # Generate new public port
+    local public_port
+    public_port=$(generate_random_port "$service_name" "$actual_port")
+    
+    # Add new iptables rules
+    add_redirect "$service_name" "$actual_port" "$public_port"
+    
+    # Update state
+    write_state "$service_name" "$actual_port" "$public_port"
+    
+    log "Port rotation complete. Service now accessible on port: $public_port"
+    echo "$public_port"
+}
+
+remove_service() {
+    local service_name=$1
+    
+    log "Removing port rotation for service: $service_name"
+    
+    local state
+    state=$(read_state "$service_name")
+    
+    if [[ -z "$state" ]]; then
+        error "Service '$service_name' not found in state"
+    fi
+    
+    # Extract public port from state
+    local public_port
+    local actual_port
+    public_port=$(echo "$state" | grep "^PUBLIC_PORT=" | cut -d= -f2)
+    actual_port=$(echo "$state" | grep "^ACTUAL_PORT=" | cut -d= -f2)
+    
+    if [[ -z "$public_port" ]]; then
+        error "Could not determine public port from state"
+    fi
+    
+    # Remove iptables rules
+    cleanup_old_rules "$service_name" "$actual_port" "$public_port"
+    
+    # Remove state file
+    delete_state "$service_name"
+    
+    log "Port rotation removal complete for service: $service_name"
+}
+
+show_status() {
+    log "Port Rotator Status"
+    echo "===================="
+    echo ""
+    
+    if [[ ! -d "$STATE_DIR" ]] || [[ -z "$(find "$STATE_DIR" -name '*.state' 2>/dev/null)" ]]; then
+        echo "No active port rotations"
+        return 0
+    fi
+    
+    printf "%-20s %-15s %-15s %s\n" "SERVICE" "ACTUAL_PORT" "PUBLIC_PORT" "LAST_ROTATED"
+    printf "%-20s %-15s %-15s %s\n" "-------" "----------" "-----------" "------------"
+    
+    for state_file in "$STATE_DIR"/*.state; do
+        if [[ -f "$state_file" ]]; then
+            local service_name actual_port public_port last_rotated
+            source "$state_file"
+            printf "%-20s %-15s %-15s %s\n" "$SERVICE_NAME" "$ACTUAL_PORT" "$PUBLIC_PORT" "$LAST_ROTATED"
+        fi
+    done
+    
+    echo ""
+    echo "Active iptables rules:"
+    echo "---"
+    iptables -t nat -L -n -v | grep "port_rotator" || echo "  (none)"
+}
+
+################################################################################
+# Main Entry Point
+################################################################################
+
+main() {
+    require_root
+    init_state_dir
+    
+    if [[ $# -lt 1 ]]; then
+        cat <<EOF
+Usage: $0 <command> [arguments]
+
+Commands:
+  rotate <service_name> <actual_port>   Rotate port for service (generates new public port)
+  remove <service_name>                 Remove port rotation for service
+  status                                Show all active port rotations
+
+Examples:
+  sudo $0 rotate my_app 80
+  sudo $0 remove my_app
+  sudo $0 status
+
+EOF
+        exit 1
+    fi
+    
+    local command=$1
+    
+    case "$command" in
+        rotate)
+            if [[ $# -lt 3 ]]; then
+                error "rotate requires: service_name actual_port"
+            fi
+            rotate_port "$2" "$3"
+            ;;
+        remove)
+            if [[ $# -lt 2 ]]; then
+                error "remove requires: service_name"
+            fi
+            remove_service "$2"
+            ;;
+        status)
+            show_status
+            ;;
+        *)
+            error "Unknown command: $command"
+            ;;
+    esac
+}
+
+main "$@"
+

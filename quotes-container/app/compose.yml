@@ -1,0 +1,20 @@
+services:
+  db:
+    image: postgres:latest
+    environment:
+      - POSTGRES_PASSWORD=changeme
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  quotes:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "80:80"
+    restart: unless-stopped

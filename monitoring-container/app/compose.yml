@@ -1,0 +1,26 @@
+services:
+  prometheus:
+    image: prom/prometheus
+
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./api_dos_rules.yml:/etc/prometheus/api_dos_rules.yml:ro
+    depends_on:
+      - alertmanager
+
+    network_mode: host
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:latest
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+    network_mode: host
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana-enterprise
+
+    network_mode: host
+    restart: unless-stopped

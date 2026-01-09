@@ -1,0 +1,15 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ['HighRequestRateByClientIP']
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 5m
+  receiver: "wazuh-webhook"
+
+receivers:
+  - name: "wazuh-webhook"
+    webhook_configs:
+      - url: "http://10.0.16.127:6969/alert"
+        send_resolved: false

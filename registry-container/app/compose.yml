@@ -1,0 +1,12 @@
+services:
+  reg:
+    build: .
+    environment:
+      - DATA_DIR=/etcd_data
+      - NODE_NAME=reg3
+      - NODE_IP=10.0.2.162
+      - INITIAL_CLUSTER=reg1=http://10.0.89.199:2380,reg2=http://10.0.166.120:2380,reg3=http://10.0.2.162:2380
+      - CLUSTER_TOKEN=token
+    restart: unless-stopped
+    network_mode: host
+

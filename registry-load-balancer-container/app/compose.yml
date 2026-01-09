@@ -1,0 +1,10 @@
+services:
+  apache:
+    image: httpd:latest
+
+    network_mode: host
+
+    volumes:
+      - ./apache-config:/usr/local/apache2/conf
+      - ./apache-logs:/usr/local/apache2/logs
+    restart: unless-stopped

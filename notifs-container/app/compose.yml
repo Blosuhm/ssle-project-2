@@ -1,0 +1,11 @@
+services:
+  notifs:
+    build: .
+    environment:
+      - DATA_DIR=/etcd_data
+      - NODE_NAME=notifs1
+      - NODE_IP=10.0.176.139
+      - INITIAL_CLUSTER=notifs1=http://10.0.176.139:2380
+      - CLUSTER_TOKEN=token
+    network_mode: host
+    restart: unless-stopped

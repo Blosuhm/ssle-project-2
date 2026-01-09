@@ -1,0 +1,14 @@
+groups:
+- name: api-dos
+  rules:
+  - record: api:requests:rate1m_by_ip
+    expr: sum by (client_ip) (rate(http_requests_by_client_ip_total[1m]))
+  - alert: HighRequestRateByClientIP
+    expr: api:requests:rate1m_by_ip > 10
+    for: 5s
+    labels:
+      severity: critical
+    annotations:
+      summary: "High request rate from {{ $labels.client_ip }}"
+      description: "Client IP {{ $labels.client_ip }} is sending {{ $value }} requests/s"
+

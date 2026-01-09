@@ -1,0 +1,6 @@
+services:
+  webhook:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+

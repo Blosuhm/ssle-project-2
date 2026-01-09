@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+
+set -eu
+
+service_name=$1
+service_host=$2
+service_port=$3
+
+new_port=$(/root/port_rotator rotate "$service_name" "$service_port")
+
+curl -X PUT --data '{"service":"'$service_name'","url":"http://'"$service_host"':'$new_port'"}' -H 'Content-Type: application/json' "http://10.0.103.91/api/service"
